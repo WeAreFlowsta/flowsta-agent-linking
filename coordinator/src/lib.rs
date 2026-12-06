@@ -15,7 +15,13 @@ pub struct ExternalLinkInput {
     /// The external agent's public key (e.g., from Flowsta Vault)
     pub external_agent: AgentPubKey,
     /// The external agent's raw Ed25519 signature over the sorted key pair bytes
+    /// (followed by `signed_at` as 8 big-endian bytes when it is set)
     pub external_signature: Signature,
+    /// The time both agents sign with the key pair (any unit; it only has to
+    /// be new for each linking). When set, a revoked link cannot be written
+    /// again from its old signatures.
+    #[serde(default)]
+    pub signed_at: Option<i64>,
 }
 
 /// Input for the are_agents_linked function
@@ -61,7 +67,7 @@ pub fn create_external_link(input: ExternalLinkInput) -> ExternResult<ActionHash
     }
 
     // Compute the canonical sorted key pair payload (78 bytes)
-    let payload = sorted_agent_pair_bytes(&my_pub_key, &input.external_agent)?;
+    let payload = link_payload(&my_pub_key, &input.external_agent, input.signed_at)?;
 
     // Verify the external agent's signature (raw Ed25519, no MessagePack)
     if !verify_signature_raw(
@@ -92,7 +98,8 @@ pub fn create_external_link(input: ExternalLinkInput) -> ExternResult<ActionHash
         signature_a: keys[0].1.clone(),
         agent_b: keys[1].0.clone(),
         signature_b: keys[1].1.clone(),
-        created_at: now_secs,
+        created_at: input.signed_at.unwrap_or(now_secs),
+        signed_at: input.signed_at,
     };
 
     // Commit the entry
@@ -158,6 +165,12 @@ pub fn get_linked_agents(agent: AgentPubKey) -> ExternResult<Vec<AgentPubKey>> {
                 // Only a record that wrote an attestation in this zome is
                 // read as one. Find the OTHER agent.
                 if let Some(is_same_person) = attestation_of(&record_details.record)? {
+                    // An attestation fixed by a signed time is revoked with
+                    // its entry: written again from the same signatures it
+                    // is the same entry, and stays revoked.
+                    if is_same_person.signed_at.is_some() && entry_is_revoked(&record_details.record)? {
+                        continue;
+                    }
                     // The queried agent must be one of the two in the
                     // entry (validation guarantees it for new links; this
                     // keeps the answer honest for anything older).
@@ -179,6 +192,16 @@ pub fn get_linked_agents(agent: AgentPubKey) -> ExternResult<Vec<AgentPubKey>> {
     }
 
     Ok(linked_agents)
+}
+
+/// Whether any record of this record's entry was deleted (the integrity
+/// zome lets only one of the two agents delete one).
+fn entry_is_revoked(record: &Record) -> ExternResult<bool> {
+    let Some(entry_hash) = record.action().entry_hash().cloned() else { return Ok(false) };
+    Ok(match get_details(entry_hash, GetOptions::default())? {
+        Some(Details::Entry(details)) => !details.deletes.is_empty(),
+        _ => false,
+    })
 }
 
 /// Check if two specific agents are linked (non-deleted entry exists).

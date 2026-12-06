@@ -120,6 +120,12 @@ around these):
   author is one of them, and both raw Ed25519 signatures verify over the sorted
   78-byte key pair. No forged attestation.
 - Only one of the two agents named in an entry can delete (revoke) it.
+- An entry is never updated.
+- When an entry carries `signed_at`, both signatures cover that time and
+  `created_at` equals it, so the entry is fixed by what was signed. Revoked,
+  it cannot be brought back from its old signatures: linking again takes a
+  new time and both agents signing again. Without `signed_at` (the form
+  before 0.5.0) either agent can write a revoked link again.
 - A lookup link (`AgentToIsSamePerson`) must start from one of the two agents
   named in the entry it points at, and be written by one of them. A lookup can
   therefore never answer with an attestation that did not name the queried agent.
@@ -161,7 +167,7 @@ Tag `v0.4.0` (integrity 0.3.0, coordinator 0.4.0) targets Holochain 0.7.1 (`hdi 
 
 | Tag | Integrity | Coordinator | Change |
 |---|---|---|---|
-| not tagged yet (branch `holochain-0.7`) | 0.5.0 | 0.5.0 | Validation, for Holochain 0.7.1: a record is read as an attestation only when it wrote one in this zome; an attestation refuses fields it does not have; the same rules run where the record is stored as where the entry is; an attestation is never updated; a delete is judged by the record it deletes. A new DNA hash. |
+| not tagged yet (branch `holochain-0.7`) | 0.5.0 | 0.5.0 | Validation, for Holochain 0.7.1: a record is read as an attestation only when it wrote one in this zome; an attestation refuses fields it does not have; the same rules run where the record is stored as where the entry is; an attestation is never updated; a delete is judged by the record it deletes. An optional signed time (`signed_at`) makes a revocation hold. A new DNA hash. |
 | v0.4.0 | 0.3.0 | 0.4.0 | The same zomes on Holochain 0.7.1 (`hdi =0.8.1`, `hdk =0.7.1`, Rust 1.94+). A new DNA hash: an app that moves to this tag is on a new network. |
 | v0.3.0 | 0.2.0 | 0.3.0 | Validation: only a participant may revoke an entry or write its lookup links; lookups answer only for agents named in the entry. New DNA hash for apps that embed the integrity zome. |
 | (unreleased) | 0.1.0 | 0.2.0 | `create_external_link` refuses a second live link to a different external agent. |

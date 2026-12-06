@@ -37,6 +37,16 @@ pub struct IsSamePersonEntry {
 
     /// Timestamp of when the entry was finalised
     pub created_at: i64,
+
+    /// When set, both signatures are over the sorted key pair followed by
+    /// this time (`link_payload`), and `created_at` equals it. The entry is
+    /// then fixed by what the two agents signed, so an attestation that was
+    /// revoked cannot be written again from its old signatures: the same
+    /// signatures give the same entry, and readers count a revocation of
+    /// the entry. Linking again takes a new time and both signing again.
+    /// `None`: the signatures are over the key pair alone.
+    #[serde(default)]
+    pub signed_at: Option<i64>,
 }
 
 #[hdk_entry_types]
@@ -72,6 +82,16 @@ pub fn sorted_agent_pair_bytes(
         payload.extend_from_slice(key.get_raw_39());
     }
 
+    Ok(payload)
+}
+
+/// What both agents sign: the sorted key pair (78 bytes), followed by the
+/// time as 8 big-endian bytes when the attestation carries one.
+pub fn link_payload(agent_a: &AgentPubKey, agent_b: &AgentPubKey, signed_at: Option<i64>) -> ExternResult<Vec<u8>> {
+    let mut payload = sorted_agent_pair_bytes(agent_a, agent_b)?;
+    if let Some(at) = signed_at {
+        payload.extend_from_slice(&at.to_be_bytes());
+    }
     Ok(payload)
 }
 
@@ -232,6 +252,7 @@ mod tests {
             signature_a: Signature([0u8; 64]),
             signature_b: Signature([0u8; 64]),
             created_at: 0,
+            signed_at: None,
         }
     }
 
@@ -267,7 +288,9 @@ mod tests {
 /// 1. agent_a and agent_b must be different
 /// 2. agent_a must be lexicographically smaller than agent_b (canonical ordering)
 /// 3. Author must be one of the two agents
-/// 4. Both signatures must verify over the raw sorted key pair bytes
+/// 4. Both signatures must verify over `link_payload` (the raw sorted key
+///    pair bytes, and the signed time when there is one, which `created_at`
+///    then equals)
 ///
 /// Uses `verify_signature_raw` (not `verify_signature`) for cross-conductor
 /// compatibility. External signers (e.g., Flowsta Vault) sign raw bytes with
@@ -296,7 +319,15 @@ fn validate_is_same_person_entry(
         ));
     }
 
-    let payload = sorted_agent_pair_bytes(&entry.agent_a, &entry.agent_b)?;
+    if let Some(at) = entry.signed_at {
+        if at <= 0 || entry.created_at != at {
+            return Ok(ValidateCallbackResult::Invalid(
+                "created_at must equal the time the two agents signed".to_string(),
+            ));
+        }
+    }
+
+    let payload = link_payload(&entry.agent_a, &entry.agent_b, entry.signed_at)?;
 
     // verify_signature_raw: verifies against the raw bytes without MessagePack encoding.
     // This is critical for cross-conductor linking where one signature comes from

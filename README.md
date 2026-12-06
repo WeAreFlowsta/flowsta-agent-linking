@@ -161,6 +161,7 @@ Tag `v0.4.0` (integrity 0.3.0, coordinator 0.4.0) targets Holochain 0.7.1 (`hdi 
 
 | Tag | Integrity | Coordinator | Change |
 |---|---|---|---|
+| not tagged yet (branch `holochain-0.7`) | 0.5.0 | 0.5.0 | Validation, for Holochain 0.7.1: a record is read as an attestation only when it wrote one in this zome; an attestation refuses fields it does not have; the same rules run where the record is stored as where the entry is; an attestation is never updated; a delete is judged by the record it deletes. A new DNA hash. |
 | v0.4.0 | 0.3.0 | 0.4.0 | The same zomes on Holochain 0.7.1 (`hdi =0.8.1`, `hdk =0.7.1`, Rust 1.94+). A new DNA hash: an app that moves to this tag is on a new network. |
 | v0.3.0 | 0.2.0 | 0.3.0 | Validation: only a participant may revoke an entry or write its lookup links; lookups answer only for agents named in the entry. New DNA hash for apps that embed the integrity zome. |
 | (unreleased) | 0.1.0 | 0.2.0 | `create_external_link` refuses a second live link to a different external agent. |

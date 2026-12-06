@@ -155,23 +155,22 @@ pub fn get_linked_agents(agent: AgentPubKey) -> ExternResult<Vec<AgentPubKey>> {
                     continue;
                 }
 
-                // Extract the entry and find the OTHER agent
-                if let Some(entry) = record_details.record.entry().as_option() {
-                    if let Ok(is_same_person) = IsSamePersonEntry::try_from(entry) {
-                        // The queried agent must be one of the two in the
-                        // entry (validation guarantees it for new links; this
-                        // keeps the answer honest for anything older).
-                        let other_agent = if is_same_person.agent_a == agent {
-                            is_same_person.agent_b.clone()
-                        } else if is_same_person.agent_b == agent {
-                            is_same_person.agent_a.clone()
-                        } else {
-                            continue;
-                        };
+                // Only a record that wrote an attestation in this zome is
+                // read as one. Find the OTHER agent.
+                if let Some(is_same_person) = attestation_of(&record_details.record)? {
+                    // The queried agent must be one of the two in the
+                    // entry (validation guarantees it for new links; this
+                    // keeps the answer honest for anything older).
+                    let other_agent = if is_same_person.agent_a == agent {
+                        is_same_person.agent_b.clone()
+                    } else if is_same_person.agent_b == agent {
+                        is_same_person.agent_a.clone()
+                    } else {
+                        continue;
+                    };
 
-                        if !linked_agents.contains(&other_agent) {
-                            linked_agents.push(other_agent);
-                        }
+                    if !linked_agents.contains(&other_agent) {
+                        linked_agents.push(other_agent);
                     }
                 }
             }
@@ -201,13 +200,8 @@ pub fn revoke_link(entry_action_hash: ActionHash) -> ExternResult<ActionHash> {
     let record = get(entry_action_hash.clone(), GetOptions::default())?
         .ok_or(wasm_error!("Entry not found"))?;
 
-    let entry = record
-        .entry()
-        .as_option()
-        .ok_or(wasm_error!("No entry data found"))?;
-
-    let is_same_person = IsSamePersonEntry::try_from(entry)
-        .map_err(|_| wasm_error!("Entry is not an IsSamePersonEntry"))?;
+    let is_same_person = attestation_of(&record)?
+        .ok_or(wasm_error!("Entry is not an IsSamePersonEntry"))?;
 
     if my_pub_key != is_same_person.agent_a && my_pub_key != is_same_person.agent_b {
         return Err(wasm_error!(

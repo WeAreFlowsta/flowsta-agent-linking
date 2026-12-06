@@ -10,6 +10,7 @@ use hdi::prelude::*;
 ///
 /// For 3+ agents, create multiple pairwise entries (A↔B, A↔C, B↔C).
 /// Revocation: a Delete of the creation action by one of the two agents.
+/// An attestation is never updated: a change is a new attestation.
 ///
 /// This zome is fully generic - no Flowsta-specific fields.
 /// Any Holochain app can include it in their DNA for pairwise agent linking.
@@ -20,6 +21,7 @@ use hdi::prelude::*;
 /// Ed25519 libraries without MessagePack encoding.
 #[hdk_entry_helper]
 #[derive(Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct IsSamePersonEntry {
     /// First agent in the pair (deterministic: always the lexicographically smaller key)
     pub agent_a: AgentPubKey,
@@ -76,74 +78,100 @@ pub fn sorted_agent_pair_bytes(
 #[hdk_extern]
 pub fn validate(op: Op) -> ExternResult<ValidateCallbackResult> {
     match op.flattened::<EntryTypes, LinkTypes>()? {
-        FlatOp::CreateEntry(op_entry) => match op_entry {
-            OpEntry::CreateEntry { app_entry, action } => match app_entry {
-                EntryTypes::IsSamePerson(entry) => {
-                    validate_is_same_person_entry(&entry, action.author())
-                }
-            },
-            OpEntry::UpdateEntry { app_entry, action, .. } => match app_entry {
-                EntryTypes::IsSamePerson(entry) => {
-                    validate_is_same_person_entry(&entry, action.author())
-                }
-            },
-            _ => Ok(ValidateCallbackResult::Valid),
-        },
+        // The same rules where the entry is stored and where the record is.
+        FlatOp::CreateEntry(OpEntry::CreateEntry { app_entry: EntryTypes::IsSamePerson(entry), action }) => validate_is_same_person_entry(&entry, action.author()),
+        FlatOp::CreateRecord(OpRecord::CreateEntry { app_entry: EntryTypes::IsSamePerson(entry), action }) => validate_is_same_person_entry(&entry, action.author()),
+
+        // An attestation is never updated, and it is public.
+        FlatOp::CreateEntry(OpEntry::UpdateEntry { .. })
+        | FlatOp::Update(OpUpdate::Entry { .. })
+        | FlatOp::Update(OpUpdate::PrivateEntry { .. })
+        | FlatOp::CreateRecord(OpRecord::UpdateEntry { .. })
+        | FlatOp::CreateRecord(OpRecord::UpdatePrivateEntry { .. }) => invalid("An attestation is never updated"),
+        FlatOp::CreateRecord(OpRecord::CreatePrivateEntry { .. }) => invalid("An attestation is public"),
+
         // A lookup link may only be created by one of the two linked agents,
         // and only from one of their keys, to an IsSamePersonEntry that
         // names that key. Anything else would let a lookup answer with an
         // attestation that never named the queried agent.
-        FlatOp::Link(OpLink::CreateLink { link_type, action }) => match link_type {
-            LinkTypes::AgentToIsSamePerson => {
-                let base_address = action.data.base_address.clone();
-                let target_address = action.data.target_address.clone();
-                let entry = match linked_entry(&target_address)? {
-                    Some(e) => e,
-                    None => {
-                        return Ok(ValidateCallbackResult::Invalid(
-                            "AgentToIsSamePerson must point at an IsSamePersonEntry".to_string(),
-                        ))
-                    }
-                };
-                Ok(validate_lookup_link(&entry, &base_address, action.author()))
-            }
-        },
-        // Removing a lookup link: the same rule as creating one.
-        FlatOp::Link(OpLink::DeleteLink { link_type, action, original_action }) => match link_type {
-            LinkTypes::AgentToIsSamePerson => {
-                let target_address = original_action.data.target_address.clone();
-                let entry = match linked_entry(&target_address)? {
-                    Some(e) => e,
-                    None => return Ok(ValidateCallbackResult::Valid),
-                };
-                if action.author() != original_action.author()
-                    && !is_participant(action.author(), &entry)
-                {
-                    return Ok(ValidateCallbackResult::Invalid(
-                        "Only one of the two linked agents can remove a lookup link".to_string(),
-                    ));
-                }
-                Ok(ValidateCallbackResult::Valid)
-            }
-        },
-        // Revoking an attestation: only one of the two agents named in it
-        // may delete it. The original entry is fetched deterministically.
-        FlatOp::Delete(OpDelete { action }) => {
-            let entry = must_get_entry(action.data.deletes_entry_address.clone())?;
-            match IsSamePersonEntry::try_from(entry.as_content()) {
-                Ok(e) => {
-                    if !is_participant(action.author(), &e) {
-                        return Ok(ValidateCallbackResult::Invalid(
-                            "Only one of the two linked agents can revoke this link".to_string(),
-                        ));
-                    }
-                    Ok(ValidateCallbackResult::Valid)
-                }
-                // Not one of ours.
-                Err(_) => Ok(ValidateCallbackResult::Valid),
+        FlatOp::Link(OpLink::CreateLink { link_type: LinkTypes::AgentToIsSamePerson, action }) => validate_create_link(&action.data.base_address, &action.data.target_address, action.author()),
+        FlatOp::CreateRecord(OpRecord::CreateLink { link_type: LinkTypes::AgentToIsSamePerson, action }) => validate_create_link(&action.data.base_address, &action.data.target_address, action.author()),
+
+        // Removing a lookup link: by whoever wrote it, or one of the two
+        // linked agents.
+        FlatOp::Link(OpLink::DeleteLink { link_type: LinkTypes::AgentToIsSamePerson, action, original_action }) => {
+            validate_delete_link(&original_action.data.target_address, original_action.author(), action.author())
+        }
+        FlatOp::CreateRecord(OpRecord::DeleteLink { action }) => {
+            let original = must_get_action(action.data.link_add_address.clone())?;
+            match &original.action().data {
+                ActionData::CreateLink(link) if link.zome_index == zome_info()?.id => validate_delete_link(&link.target_address, original.action().author(), action.author()),
+                // A link of another zome is not ours to refuse.
+                _ => Ok(ValidateCallbackResult::Valid),
             }
         }
+
+        // Revoking an attestation: only one of the two agents it names.
+        FlatOp::Delete(OpDelete { action }) => validate_delete(&action.data.deletes_address, &action.data.deletes_entry_address, action.author()),
+        FlatOp::CreateRecord(OpRecord::DeleteEntry { action }) => validate_delete(&action.data.deletes_address, &action.data.deletes_entry_address, action.author()),
         _ => Ok(ValidateCallbackResult::Valid),
+    }
+}
+
+fn invalid(reason: &str) -> ExternResult<ValidateCallbackResult> {
+    Ok(ValidateCallbackResult::Invalid(reason.to_string()))
+}
+
+/// A record's entry when the record wrote an IsSamePersonEntry in this
+/// zome: `None` for a record of any other kind, whatever its bytes would
+/// decode to.
+pub fn attestation_of(record: &Record) -> ExternResult<Option<IsSamePersonEntry>> {
+    let ActionData::Create(create) = &record.action().data else { return Ok(None) };
+    let EntryType::App(def) = &create.entry_type else { return Ok(None) };
+    let scoped = ScopedEntryDefIndex::try_from(UnitEntryTypes::IsSamePerson)?;
+    if def.zome_index != scoped.zome_index || def.entry_index != scoped.zome_type {
+        return Ok(None);
+    }
+    Ok(record.entry().as_option().and_then(|e| IsSamePersonEntry::try_from(e).ok()))
+}
+
+fn validate_create_link(base: &AnyLinkableHash, target: &AnyLinkableHash, author: &AgentPubKey) -> ExternResult<ValidateCallbackResult> {
+    match linked_entry(target)? {
+        Some(entry) => Ok(validate_lookup_link(&entry, base, author)),
+        None => invalid("AgentToIsSamePerson must point at an IsSamePersonEntry"),
+    }
+}
+
+fn validate_delete_link(target: &AnyLinkableHash, link_author: &AgentPubKey, author: &AgentPubKey) -> ExternResult<ValidateCallbackResult> {
+    if author == link_author {
+        return Ok(ValidateCallbackResult::Valid);
+    }
+    match linked_entry(target)? {
+        Some(entry) if is_participant(author, &entry) => Ok(ValidateCallbackResult::Valid),
+        _ => invalid("Only one of the two linked agents can remove a lookup link"),
+    }
+}
+
+/// A delete is judged by the record it deletes, never by the entry address
+/// the delete itself names: that address is the deleter's to write.
+fn validate_delete(deleted: &ActionHash, named_entry: &EntryHash, author: &AgentPubKey) -> ExternResult<ValidateCallbackResult> {
+    let scoped = ScopedEntryDefIndex::try_from(UnitEntryTypes::IsSamePerson)?;
+    let ours = match &must_get_action(deleted.clone())?.action().data {
+        ActionData::Create(CreateData { entry_type: EntryType::App(def), entry_hash, .. }) | ActionData::Update(UpdateData { entry_type: EntryType::App(def), entry_hash, .. })
+            if def.zome_index == scoped.zome_index =>
+        {
+            Some(entry_hash.clone())
+        }
+        _ => None,
+    };
+    // Not this zome's record (a capability grant): not ours to refuse.
+    let Some(entry_hash) = ours else { return Ok(ValidateCallbackResult::Valid) };
+    if &entry_hash != named_entry {
+        return invalid("A delete names the entry of the record it deletes");
+    }
+    match attestation_of(&must_get_valid_record(deleted.clone())?)? {
+        Some(entry) if is_participant(author, &entry) => Ok(ValidateCallbackResult::Valid),
+        _ => invalid("Only one of the two linked agents can revoke this link"),
     }
 }
 
@@ -176,17 +204,13 @@ pub fn validate_lookup_link(
 
 /// The IsSamePersonEntry a lookup link points at, fetched deterministically
 /// through the action that created it. `None` when the target is not an
-/// action hash or its record holds no IsSamePersonEntry.
+/// action hash or its record did not write an IsSamePersonEntry here.
 fn linked_entry(target: &AnyLinkableHash) -> ExternResult<Option<IsSamePersonEntry>> {
     let action_hash = match ActionHash::try_from(target.clone()) {
         Ok(h) => h,
         Err(_) => return Ok(None),
     };
-    let record = must_get_valid_record(action_hash)?;
-    Ok(record
-        .entry()
-        .as_option()
-        .and_then(|e| IsSamePersonEntry::try_from(e).ok()))
+    attestation_of(&must_get_valid_record(action_hash)?)
 }
 
 #[cfg(test)]
